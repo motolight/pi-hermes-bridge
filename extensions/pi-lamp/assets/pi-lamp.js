@@ -663,6 +663,7 @@
     const it = itemBox('pilamp-item--' + j.view
       + (wv ? ' pilamp-item--wd-' + wv : (wlbl ? ' pilamp-item--wd-recovered' : '')));
     const l1 = el('pilamp-item-main');
+    if (j.hq_task_id) l1.appendChild(el('pilamp-item-id', j.hq_task_id + ' · '));
     l1.appendChild(el('pilamp-item-id', j.job_id));
     if (j.view === 'stalled') l1.appendChild(el('pilamp-warn', ' · silent ' + fmtDur(j.activity_age_s)));
     else l1.appendChild(el('pilamp-dim', ' · ' + VIEW_LABEL[j.view]));
@@ -713,6 +714,7 @@
     const it = itemBox(delivFail ? 'pilamp-item--deliveryfailed'
       : 'pilamp-item--' + j.view + (isAwaiting(j) ? ' pilamp-item--awaiting' : ''));
     const l1 = el('pilamp-item-main');
+    if (j.hq_task_id) l1.appendChild(el('pilamp-item-id', j.hq_task_id + ' · '));
     l1.appendChild(el('pilamp-item-id', j.job_id));
     l1.appendChild(el((kind === 'problem' || delivFail) ? 'pilamp-warn' : 'pilamp-dim',
       ' · ' + (isAwaiting(j) ? 'Pi done · waiting for Hermes'

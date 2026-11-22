@@ -886,8 +886,10 @@ def _wd(state="suspected_stall", **over):
     return block
 
 
-def test_version_is_bumped_for_the_watchdog():
-    assert _writer_mod().VERSION == "1.4.0"
+def test_version_is_bumped_for_the_writer_contract():
+    # pinned on purpose: any writer-visible contract change must bump
+    # VERSION (and manage.py's registration version) together
+    assert _writer_mod().VERSION == "1.5.0"
 
 
 def test_watchdog_block_maps_to_wd_view(tmp_path):

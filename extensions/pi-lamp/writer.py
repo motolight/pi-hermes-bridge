@@ -41,12 +41,21 @@ moves `view` or `group`, and an old reader ignores it.  The diagnosis summary
 is capped at 300 chars and path-redacted like `error`; no cmdline text ever
 leaves the box.
 
+Since 1.5 a webhook-origin job is visible in exactly ONE chat when the
+operator bound its webhook route to their own WebUI session (`pi-bridge
+hq-bind`, PI_BRIDGE_HOME/hq-bindings.json, 0600): session_keys then returns
+that recorded id instead of filtering the job out, and the job additionally
+carries `hq_task_id` — strictly the text of a `HQ-YYYYMMDD-NNN` pattern match
+inside the task, never task text itself, so the no-secrets rule is untouched.
+No binding file (or a corrupt one) means byte-for-byte the pre-1.5 view.
+
 Output (atomic): PI_LAMP_OUT (default
 ~/.hermes/webui/extensions/pi-lamp/status.json), fetched by the pi-lamp
 extension JS same-origin at /extensions/pi-lamp/status.json.
 """
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
 import os
@@ -59,7 +68,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 JOB_ID_RE = re.compile(r"^pb-\d{8}T\d{6}Z-[0-9a-f]{6}$")
 UNIT_RE = re.compile(r"^pi-bridge-pb-\d{8}T\d{6}Z-[0-9a-f]{6}-t\d{1,4}$")
@@ -498,11 +507,117 @@ def piweb_view(job: dict, cache: dict, now: float, budget: Budget) -> dict | Non
 # counted twice.
 WILDCARD_SESSION = "*"
 
+# --- same-chat observability for webhook-origin jobs (HQ-20261123-008) -----
+# A read-only mirror of pi_bridge/hq_binding.py (the writer is a standalone
+# stdlib script and cannot import the bridge package; tests/test_hq_binding.py
+# and tests/test_writer_bindings.py pin both sides to the same behaviour).
+# The operator file PI_BRIDGE_HOME/hq-bindings.json (0600, written only by
+# `pi-bridge hq-bind`) maps ONE webhook route to the owner's own WebUI
+# session; only that exact recorded id can ever be returned here.  Missing or
+# corrupt file -> no bindings -> the pre-binding behaviour, byte for byte.
+BINDINGS_FILE = BRIDGE_HOME / "hq-bindings.json"
+_BIND_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_BIND_ROUTE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_BIND_PROFILE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+# Strict on both sides: no digits spilling past the sequence, no identifier
+# characters glued in front (a path like xHQ-... or a 5-digit sequence is not
+# an HQ id and must not be reported as one).
+_HQ_TASK_ID_RE = re.compile(r"(?<![\w-])HQ-\d{8}-\d{3}(?!\d)")
+_bindings_cache = {"key": None, "map": {}}
+
+
+def load_bindings() -> dict:
+    """route -> {ui_session_id, profile}; {} on any problem. Never raises."""
+    try:
+        st = BINDINGS_FILE.stat()
+        key = (st.st_mtime_ns, st.st_size)
+        if key == _bindings_cache["key"]:
+            return _bindings_cache["map"]
+        raw = json.loads(BINDINGS_FILE.read_text(encoding="utf-8"))
+        out = {}
+        if isinstance(raw, dict) and isinstance(raw.get("bindings"), dict):
+            for route, e in raw["bindings"].items():
+                if (isinstance(route, str) and _BIND_ROUTE_RE.fullmatch(route)
+                        and isinstance(e, dict)
+                        and isinstance(e.get("ui_session_id"), str)
+                        and _BIND_ID_RE.fullmatch(e["ui_session_id"])):
+                    profile = e.get("profile", "default")
+                    if (isinstance(profile, str)
+                            and _BIND_PROFILE_RE.fullmatch(profile)):
+                        out[route] = {"ui_session_id": e["ui_session_id"],
+                                      "profile": profile}
+        _bindings_cache["key"], _bindings_cache["map"] = key, out
+    except (OSError, ValueError):
+        return {}
+    return out
+
+
+def decode_webhook_chat_id(chat_id):
+    """(profile, route, delivery_id) for a webhook delivery chat id, else None.
+
+    Mirrors the gateway's _WebhookDeliveryIdentity: `webhook:v2:` +
+    unpadded base64url of the JSON tuple [profile, route, delivery_id]; the
+    legacy `webhook:{route}:{delivery}` spelling reads as profile "default".
+    Never raises.
+    """
+    if not isinstance(chat_id, str):
+        return None
+    if chat_id.startswith("webhook:v2:"):
+        token = chat_id[len("webhook:v2:"):]
+        if not token:
+            return None
+        try:
+            parts = json.loads(base64.urlsafe_b64decode(
+                token + "=" * (-len(token) % 4)).decode("utf-8"))
+        except Exception:
+            return None
+        if (isinstance(parts, list) and len(parts) == 3
+                and all(isinstance(p, str) and p for p in parts)):
+            return tuple(parts)
+        return None
+    if chat_id.startswith("webhook:"):
+        parts = chat_id.split(":", 2)
+        if len(parts) == 3 and parts[1] and parts[2]:
+            return ("default", parts[1], parts[2])
+    return None
+
+
+def webhook_binding(job: dict):
+    """The operator binding governing this job's webhook origin, or None."""
+    origin = job.get("origin")
+    if not isinstance(origin, dict) or origin.get("platform") != "webhook":
+        return None
+    decoded = decode_webhook_chat_id(origin.get("chat_id"))
+    if not decoded:
+        return None
+    profile, route, _delivery = decoded
+    entry = load_bindings().get(route)
+    if entry and entry["profile"] == profile:
+        return entry
+    return None
+
+
+def hq_task_id(job: dict) -> str | None:
+    """The HQ task id of a bound webhook job, or None.
+
+    NOT task text: only the output of a strict HQ-YYYYMMDD-NNN pattern match
+    can reach status.json, so a task that merely contains a path or secret
+    still leaks nothing.  Card decoration only.
+    """
+    task = job.get("task")
+    if not isinstance(task, str):
+        return None
+    m = _HQ_TASK_ID_RE.search(task[:4000])
+    return m.group(0) if m else None
+
 
 def session_keys(job: dict) -> list[str]:
     origin = job.get("origin")
     if not isinstance(origin, dict) or not origin:
         return [WILDCARD_SESSION]  # null / missing / empty origin: visible everywhere
+    if origin.get("platform") == "webhook":
+        bound = webhook_binding(job)
+        return [bound["ui_session_id"]] if bound else []
     if origin.get("platform") != "webui":
         return []
     keys = []
@@ -847,6 +962,12 @@ def job_view(job_dir: Path, job: dict, now: float, cache: dict, budget: Budget) 
         wv = watchdog_view(job)
         if wv:
             out["watchdog"] = wv
+    if webhook_binding(job):
+        # Additive card label for a bound webhook-origin (HQ) job, so the
+        # owner can tell which HQ task a bare job_id is (HQ-20261123-008).
+        hq = hq_task_id(job)
+        if hq:
+            out["hq_task_id"] = hq
     try:
         pwv = piweb_view(job, cache, now, budget)
     except Exception:
