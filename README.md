@@ -155,7 +155,9 @@ Hermes webhook platform beyond loopback — not recommended), env overrides in
   boundary, never a user-looking message, no session-lease contention; see
   [`docs/WEBUI_COMPLETION_EVENT_SPEC.md`](docs/WEBUI_COMPLETION_EVENT_SPEC.md));
   and *nothing along the origin* for an empty/`webhook`/`local`/unknown origin
-  (no default channel). If the operator wants finished cron/wake jobs to be
+  (no default channel) — with one operator-gated exception: a `webhook`
+  ROUTE bound via `pi-bridge hq-bind` delivers to the owner's own WebUI chat
+  ([`docs/HQ_SAME_CHAT_OBSERVABILITY.md`](docs/HQ_SAME_CHAT_OBSERVABILITY.md)). If the operator wants finished cron/wake jobs to be
   announced anyway, `wake.json` `fallback_channel` (e.g.
   `"telegram:261266401"`) sends exactly **one** copy of that same summary to
   one operator-owned chat, recorded as `channel: "<platform>-fallback"` — the
@@ -216,6 +218,13 @@ Hermes webhook platform beyond loopback — not recommended), env overrides in
   abandoned — the lamp no longer lies green about an unreceived result.
   No new port, no sidecar, no LLM in the loop; see
   [`extensions/pi-lamp/README.md`](extensions/pi-lamp/README.md).
+* **Same-chat observability of webhook-origin (HQ) tasks (`pi-bridge
+  hq-bind`)** — the operator binds one webhook ROUTE to their own WebUI
+  session; from then on those jobs appear as a lamp card in that chat (with
+  their `HQ-…` task id) and their outcome rides the native completion-event
+  path into the same chat. Operator-local 0600 state, exact single-session
+  routing, unbound routes unchanged; see
+  [`docs/HQ_SAME_CHAT_OBSERVABILITY.md`](docs/HQ_SAME_CHAT_OBSERVABILITY.md).
 
 ## Job queue (GPU capacity control)
 
