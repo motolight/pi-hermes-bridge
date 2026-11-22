@@ -18,6 +18,12 @@ pi-bridge watchdog status [--json]  (read-only watchdog heartbeat + per-job watc
 pi-bridge recover  JOB_ID [--json]  (tier-1 stall recovery: interrupt ONLY verified descendant
                    tool commands of that one bridge job; never Pi, never arbitrary PIDs)
 pi-bridge web-info JOB_ID   (read-only PI WEB observability view, JSON)
+pi-bridge hq-bind  status [--json]   (route -> own-WebUI-chat bindings, HQ-20261123-008)
+pi-bridge hq-bind  bind --route R (--capture | --session-id S) [--profile P] [--json]
+                   (make webhook-origin jobs on route R observable in the
+                   owner's WebUI chat: lamp card + native completion event;
+                   --capture binds the chat THIS command runs in)
+pi-bridge hq-bind  unbind --route R  (back to the pre-binding behaviour)
 """
 from __future__ import annotations
 
@@ -187,6 +193,30 @@ def main(argv=None) -> int:
     rc.add_argument("job_id")
     rc.add_argument("--json", action="store_true")
 
+    hb = sub.add_parser("hq-bind",
+                        help="same-chat observability for webhook-origin jobs "
+                             "(HQ tasks): bind one webhook route to the "
+                             "owner's own WebUI session (operator-only "
+                             "state, 0600; jobs never choose their chat)")
+    hb_sub = hb.add_subparsers(dest="hq_cmd", required=True)
+    hbs = hb_sub.add_parser("status", help="list the current bindings")
+    hbs.add_argument("--json", action="store_true")
+    hbb = hb_sub.add_parser("bind", help="bind one route to a WebUI session")
+    hbb.add_argument("--route", required=True,
+                     help="webhook route name, e.g. deuterion-queue")
+    group = hbb.add_mutually_exclusive_group(required=True)
+    group.add_argument("--capture", action="store_true",
+                       help="bind the WebUI session this command runs inside "
+                            "(send the command as a message in the target chat)")
+    group.add_argument("--session-id", metavar="S",
+                       help="explicit WebUI session id (operator is the peer)")
+    hbb.add_argument("--profile", default="default",
+                     help="Hermes profile the route belongs to (default: default)")
+    hbb.add_argument("--json", action="store_true")
+    hbu = hb_sub.add_parser("unbind", help="remove one binding")
+    hbu.add_argument("--route", required=True)
+    hbu.add_argument("--json", action="store_true")
+
     args = ap.parse_args(argv)
     try:
         if args.cmd == "submit":
@@ -290,6 +320,21 @@ def main(argv=None) -> int:
                 print(json.dumps(result, ensure_ascii=False))
             if not result.get("ok"):
                 return 2
+        elif args.cmd == "hq-bind":
+            from . import hq_binding
+            if args.hq_cmd == "status":
+                out = {"path": str(hq_binding.bindings_path()),
+                       "bindings": hq_binding.load_bindings()}
+                print(json.dumps(out, ensure_ascii=False))
+            elif args.hq_cmd == "bind":
+                sid = (hq_binding.capture_webui_session_id()
+                       if args.capture else args.session_id)
+                entry = hq_binding.bind(args.route, sid, profile=args.profile)
+                print(json.dumps({"bound": entry}, ensure_ascii=False))
+            else:
+                existed = hq_binding.unbind(args.route)
+                print(json.dumps({"route": args.route, "removed": existed},
+                                 ensure_ascii=False))
         elif args.cmd == "watchdog":
             from . import watchdog as wdog
             if args.wd_cmd == "tick":

@@ -95,7 +95,7 @@ import shutil
 import subprocess
 import time
 
-from . import state, wake, webui_event
+from . import hq_binding, state, wake, webui_event
 
 # Platforms whose chats a human reads asynchronously; `hermes send` reaches
 # them by bot token.  Anything else is not a delivery target.
@@ -306,6 +306,22 @@ def plan(job: dict, hermes_bin: str, text: str,
     """
     origin = job.get("origin") if isinstance(job.get("origin"), dict) else {}
     platform = origin.get("platform") or ""
+    if platform == "webhook":
+        # HQ-20261123-008: a webhook session is no channel a human reads --
+        # unless the operator bound its ROUTE to their own WebUI chat
+        # (`pi-bridge hq-bind`).  The destination then is that recorded
+        # session id and nothing else (see pi_bridge/hq_binding.py); the
+        # delivery itself rides the same native completion-event path a
+        # webui-origin job uses below: no CLI, no second resume, no retry.
+        # Without a binding the pre-binding behaviour is untouched.
+        bound = hq_binding.lookup(origin)
+        if bound:
+            return {
+                "kind": "webui-event",
+                "channel": f"webui:{bound['ui_session_id']}",
+                "argv": None,
+                "reason": None,
+            }
     if platform == WEBUI_PLATFORM:
         sid = origin.get("ui_session_id") or origin.get("chat_id") or ""
         if not sid or not ID_RE.fullmatch(sid):

@@ -813,3 +813,114 @@ def test_the_fallback_is_never_planned_without_a_runnable_binary(env,
                          bad_bin, "text", fb)
         assert (p["kind"], p["reason"], p["argv"]) == (
             None, "no-webui-session-id", None), bad_bin
+
+
+# ---------------------------------------------------------------------------
+# HQ-20261123-008: same-chat observability for webhook-origin jobs
+#
+# A GitHub-queue task enters Hermes on a webhook route, so its dispatching
+# run carries origin {platform: "webhook", chat_id: "webhook:v2:<token>"} --
+# no channel a human reads.  `pi-bridge hq-bind` lets the operator map ONE
+# such route to their own WebUI session; from then on that job's outcome
+# rides the same native completion-event path a webui-origin job uses, and
+# nothing else changes: every other webhook job (unbound route, malformed
+# chat id, foreign profile, foreign platform) behaves byte-for-byte as before,
+# fallback included.  See pi_bridge/hq_binding.py.
+# ---------------------------------------------------------------------------
+
+BOUND_SID = "6fe30064f5c9"
+BOUND_ROUTE = "pi-bridge-wake"          # the route WEBHOOK_ORIGIN decodes to
+
+
+def write_binding(env, route=BOUND_ROUTE, sid=BOUND_SID, profile="default"):
+    """Operator state exactly as `pi-bridge hq-bind bind` would leave it."""
+    (env["home"] / "hq-bindings.json").write_text(json.dumps(
+        {"version": 1, "bindings": {route: {
+            "ui_session_id": sid, "profile": profile}}}), encoding="utf-8")
+
+
+def test_plan_bound_route_is_a_webui_event_never_a_cli(env, monkeypatch):
+    """The bound case plans like a webui job: native event, no argv, no
+    fallback -- and never a `send` into the recorded chat."""
+    from pi_bridge import deliver
+
+    monkeypatch.setenv("PI_BRIDGE_HOME", str(env["home"]))
+    write_binding(env)
+    fb = deliver.parse_fallback(FALLBACK_TARGET)
+    p = deliver.plan(_fb_job({"platform": "webhook", "chat_id":
+                              _webhook_chat_id(BOUND_ROUTE)}),
+                     str(FAKE_HERMES), "text", fb)
+    assert (p["kind"], p["channel"], p["argv"], p["reason"]) == (
+        "webui-event", f"webui:{BOUND_SID}", None, None)
+
+
+def _webhook_chat_id(route, profile="default", delivery="hq-1"):
+    import base64
+    payload = json.dumps((profile, route, delivery), separators=(",", ":"))
+    return "webhook:v2:" + base64.urlsafe_b64encode(
+        payload.encode()).decode().rstrip("=")
+
+
+def test_plan_unbound_and_spoofed_shapes_keep_the_old_behaviour(env, monkeypatch):
+    """The negative matrix: with one route bound, every NEAR-miss must still
+    plan exactly what it planned before bindings existed (fallback here)."""
+    from pi_bridge import deliver
+
+    monkeypatch.setenv("PI_BRIDGE_HOME", str(env["home"]))
+    write_binding(env)                       # governs BOUND_ROUTE only
+    fb = deliver.parse_fallback(FALLBACK_TARGET)
+    for origin in (
+        {"platform": "webhook", "chat_id": _webhook_chat_id("other-route")},
+        {"platform": "webhook", "chat_id":
+            _webhook_chat_id(BOUND_ROUTE, profile="someone-else")},
+        {"platform": "webhook", "chat_id": "webhook:v2:!!!"},
+        {"platform": "webhook", "chat_id": "garbage"},
+        {"platform": "webhook"},
+        {"platform": "webhook", "chat_id":
+            f"webhook:v2:{BOUND_SID}"},           # a bare session id is not a token
+        {"platform": "telegram", "chat_id": BOUND_SID},   # a live chat: its own channel
+    ):
+        p = deliver.plan(_fb_job(origin), str(FAKE_HERMES), "text", fb)
+        if origin.get("platform") == "telegram":
+            assert (p["kind"], p["channel"]) == ("send", f"telegram:{BOUND_SID}")
+        else:
+            assert p["kind"] == "send-fallback", origin
+            assert p["channel"] == "telegram-fallback", origin
+    # legacy spelling of the SAME route is governed too (pre-v2 admissions)
+    p = deliver.plan(_fb_job({"platform": "webhook",
+                              "chat_id": f"webhook:{BOUND_ROUTE}:d9"}),
+                     str(FAKE_HERMES), "text", fb)
+    assert (p["kind"], p["channel"]) == ("webui-event", f"webui:{BOUND_SID}")
+
+
+def test_bound_webhook_completion_reaches_the_chat_natively(env, workdir,
+                                                            tmp_path):
+    """End to end: runner finishes the job, the ONLY artifact is the durable
+    spool request for the recorded session -- zero Hermes CLI invocations,
+    even with the fallback switched on and a CLI that would refuse."""
+    write_binding(env)
+    set_fallback(env)
+    e, log = hermes_env(tmp_path, mode="refused")
+    jid = submit(env, workdir, WEBHOOK_ORIGIN, extra_env=e)["job_id"]
+
+    st = wait_delivery(jid, extra_env=e)
+    d = st["delivery"]
+    assert (d["attempted"], d["ok"], d["kind"], d["reason"], d["channel"]) == (
+        True, False, "webui-event", "queued", f"webui:{BOUND_SID}")
+    assert read_calls(log) == []          # no CLI at all, fallback untouched
+    req = spool(env, jid)
+    assert req is not None and req["ui_session_id"] == BOUND_SID
+    assert req["state"] == "pending" and req["status"] == "completed"
+    assert st["status"] == "completed"
+
+
+def test_unbound_webhook_completion_still_uses_the_fallback(env, workdir,
+                                                            tmp_path):
+    """A binding for one route changes nothing for any other route."""
+    write_binding(env, route="some-other-route")
+    set_fallback(env)
+    e, log = hermes_env(tmp_path)
+    jid = submit(env, workdir, WEBHOOK_ORIGIN, extra_env=e)["job_id"]
+    st = wait_delivery(jid, extra_env=e)
+    assert st["delivery"]["kind"] == "send-fallback"
+    assert spool(env, jid) is None
